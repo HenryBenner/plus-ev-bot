@@ -209,6 +209,65 @@ async def test_opposite_live_side_claims_cannot_both_succeed(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_live_event_lock_allows_only_exact_repeats(tmp_path: Path):
+    database = Database(tmp_path / "event_lock.db")
+    await database.initialize()
+    assert await database.claim_live_position(
+        "game-1", "team-a-wins", "YES", "one"
+    ) is None
+    assert await database.claim_live_position(
+        "game-1", "team-a-wins", "YES", "two"
+    ) is None
+    assert await database.claim_live_position(
+        "game-1", "team-a-wins", "NO", "three"
+    ) == "live_conflicting_event_position"
+    assert await database.claim_live_position(
+        "game-1", "team-b-wins", "YES", "four"
+    ) == "live_conflicting_event_position"
+    assert await database.claim_live_position(
+        "game-2", "team-b-wins", "YES", "five"
+    ) is None
+    assert await database.claim_live_position(
+        "game-3", "team-a-wins", "NO", "six"
+    ) == "live_opposite_side_already_attempted"
+
+
+@pytest.mark.asyncio
+async def test_live_event_lock_respects_historical_live_trade(tmp_path: Path):
+    database = Database(tmp_path / "historic_event.db")
+    await database.initialize()
+    now = datetime(2026, 7, 23, 18, tzinfo=timezone.utc)
+    signal = FadeSignal.from_message(sample_message(), now)
+    await database.add_signal(signal)
+    from fadebot.models import PaperFill
+
+    market = MarketInfo(
+        **{
+            **make_market(now + timedelta(days=1)).__dict__,
+            "event_slug": "historic-game",
+            "market_slug": "team-a-wins",
+            "platform": "us",
+        }
+    )
+    await database.create_trade(
+        signal,
+        market,
+        "team-a-wins::YES",
+        PaperFill(10, 5, 0, 5, 0.5, True),
+        now,
+        execution_mode="live",
+        outcome="YES",
+        platform="us",
+    )
+    assert await database.claim_live_position(
+        "historic-game", "team-a-wins", "YES", "same"
+    ) is None
+    assert await database.claim_live_position(
+        "historic-game", "team-b-wins", "YES", "conflict"
+    ) == "live_conflicting_event_position"
+
+
+@pytest.mark.asyncio
 async def test_live_side_lock_respects_older_live_trades_but_not_paper(tmp_path: Path):
     database = Database(tmp_path / "historic_live.db")
     await database.initialize()

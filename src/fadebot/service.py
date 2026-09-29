@@ -257,10 +257,38 @@ class TradingService:
         if available_shares <= 0 or available_shares + 1e-9 < min_order_size:
             await reject("unfilled_no_liquidity")
             return
-        if not await self.database.claim_live_market_side(
-            target_market.market_slug, target_outcome, signal.signal_id
-        ):
-            await reject("live_opposite_side_already_attempted")
+        required_buying_power = (
+            self.settings.live_shares_per_trade
+            * max_price
+            * (1 + target_market.fee_rate)
+        )
+        try:
+            buying_power = await self.live_executor.buying_power()
+        except Exception as exc:
+            await reject("live_balance_unavailable")
+            logger.warning(
+                "Live buying power unavailable for %s: error_type=%s",
+                target_market.market_slug,
+                type(exc).__name__,
+            )
+            return
+        logger.info(
+            "LIVE BALANCE CHECK market=%s buying_power=%.6f required=%.6f",
+            target_market.market_slug,
+            buying_power,
+            required_buying_power,
+        )
+        if buying_power + 1e-9 < required_buying_power:
+            await reject("live_insufficient_buying_power")
+            return
+        lock_rejection = await self.database.claim_live_position(
+            target_market.event_slug,
+            target_market.market_slug,
+            target_outcome,
+            signal.signal_id,
+        )
+        if lock_rejection:
+            await reject(lock_rejection)
             return
         logger.info(
             "LIVE CHASE START signal_id=%s source_market=%s market=%s outcome=%s "

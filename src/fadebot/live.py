@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -67,6 +68,36 @@ class PolymarketLiveExecutor:
         return await asyncio.to_thread(
             self._buy_sync, token_id, max_price, requested_shares
         )
+
+    async def buying_power(self) -> float:
+        """Return authenticated USD buying power from the SDK account API."""
+        return await asyncio.to_thread(self._buying_power_sync)
+
+    def _buying_power_sync(self) -> float:
+        client = self._client or self._build_client()
+        self._client = client
+        response = client.account.balances()
+        if not isinstance(response, dict):
+            raise ValueError("Account balances response is not an object")
+        balances = response.get("balances")
+        if not isinstance(balances, list):
+            raise ValueError("Account balances response has no balances list")
+        for balance in balances:
+            if not isinstance(balance, dict):
+                continue
+            if str(balance.get("currency") or "").upper() != "USD":
+                continue
+            value = balance.get("buyingPower")
+            if isinstance(value, bool):
+                break
+            try:
+                buying_power = float(value)
+            except (TypeError, ValueError):
+                break
+            if math.isfinite(buying_power):
+                return buying_power
+            break
+        raise ValueError("USD buyingPower is missing or invalid")
 
     def _buy_sync(
         self,

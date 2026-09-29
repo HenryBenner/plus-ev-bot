@@ -77,16 +77,24 @@ def attempt(classification, shares=0, price=0.50, order_id="order"):
 
 
 class Executor:
-    def __init__(self, results):
+    def __init__(self, results, buying_power=100.0):
         self.results = list(results)
+        self.buying_power_result = buying_power
         self.calls = []
+
+    async def buying_power(self):
+        if isinstance(self.buying_power_result, Exception):
+            raise self.buying_power_result
+        return self.buying_power_result
 
     async def buy(self, **kwargs):
         self.calls.append(kwargs)
         return self.results.pop(0)
 
 
-async def configured_service(tmp_path, results, *, prices=(0.50,)):
+async def configured_service(
+    tmp_path, results, *, prices=(0.50,), buying_power=100.0
+):
     database = Database(tmp_path / "live.db")
     await database.initialize()
     settings = Settings(
@@ -100,7 +108,7 @@ async def configured_service(tmp_path, results, *, prices=(0.50,)):
     service.polymarket = SourceClient()
     service.polymarket_us = USClient(prices)
     service.market_mapper = Mapper()
-    service.live_executor = Executor(results)
+    service.live_executor = Executor(results, buying_power)
 
     async def no_sleep(_):
         return None
@@ -230,7 +238,58 @@ async def test_reversal_is_rejected_after_first_live_order(tmp_path):
         await service.process_message(make_message("NO", "2026-07-23T18:01:00Z"), NOW)
         assert len(service.live_executor.calls) == 1
         reasons = (await database.summary("live"))["rejections"]
-        assert any(row["reason"] == "live_opposite_side_already_attempted" for row in reasons)
+        assert any(row["reason"] == "live_conflicting_event_position" for row in reasons)
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_enough_buying_power_continues_to_order(tmp_path):
+    service, database = await configured_service(
+        tmp_path, [attempt("filled", 10)], buying_power=6.3
+    )
+    try:
+        await service.process_message(make_message(), NOW)
+        assert len(service.live_executor.calls) == 1
+        assert len(await database.recent_trades(mode="live")) == 1
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_insufficient_buying_power_places_no_order_or_lock(tmp_path):
+    service, database = await configured_service(
+        tmp_path, [attempt("filled", 10)], buying_power=5.0
+    )
+    try:
+        await service.process_message(make_message(), NOW)
+        assert service.live_executor.calls == []
+        assert (await database.summary("live"))["rejections"] == [
+            {"reason": "live_insufficient_buying_power", "count": 1}
+        ]
+        assert await database.claim_live_position(
+            "us-market", "another-market", "YES", "next"
+        ) is None
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "balance_error", [RuntimeError("account unavailable"), ValueError("malformed")]
+)
+async def test_unavailable_or_malformed_balance_places_no_order(
+    tmp_path, balance_error
+):
+    service, database = await configured_service(
+        tmp_path, [attempt("filled", 10)], buying_power=balance_error
+    )
+    try:
+        await service.process_message(make_message(), NOW)
+        assert service.live_executor.calls == []
+        assert (await database.summary("live"))["rejections"] == [
+            {"reason": "live_balance_unavailable", "count": 1}
+        ]
     finally:
         await service.stop()
 

@@ -81,6 +81,14 @@ CREATE TABLE IF NOT EXISTS live_market_sides (
     claimed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS live_event_positions (
+    event_slug TEXT PRIMARY KEY,
+    market_slug TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('YES', 'NO')),
+    first_signal_id TEXT NOT NULL,
+    claimed_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS live_attempts (
     signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
     status TEXT NOT NULL,
@@ -374,6 +382,97 @@ class Database:
             )
             await db.commit()
             return True
+
+    async def claim_live_position(
+        self,
+        event_slug: str,
+        market_slug: str,
+        outcome: str,
+        signal_id: str,
+    ) -> str | None:
+        """Atomically claim compatible event and market live positions.
+
+        Returns the rejection reason when either lock conflicts, otherwise None.
+        """
+        selected = outcome.upper()
+        if selected not in {"YES", "NO"}:
+            raise ValueError("Live market side must be YES or NO")
+        if not event_slug:
+            raise ValueError("Live event slug is required")
+
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            event_position = await (
+                await db.execute(
+                    """SELECT market_slug, outcome FROM live_event_positions
+                       WHERE event_slug = ?""",
+                    (event_slug,),
+                )
+            ).fetchone()
+            if event_position is not None and (
+                str(event_position[0]) != market_slug
+                or str(event_position[1]).upper() != selected
+            ):
+                await db.commit()
+                return "live_conflicting_event_position"
+
+            historic_event_conflict = await (
+                await db.execute(
+                    """SELECT 1 FROM trades
+                       WHERE event_slug = ? AND execution_mode = 'live'
+                         AND (market_slug <> ? OR UPPER(outcome) <> ?)
+                       LIMIT 1""",
+                    (event_slug, market_slug, selected),
+                )
+            ).fetchone()
+            if historic_event_conflict is not None:
+                await db.commit()
+                return "live_conflicting_event_position"
+
+            market_position = await (
+                await db.execute(
+                    "SELECT outcome FROM live_market_sides WHERE market_slug = ?",
+                    (market_slug,),
+                )
+            ).fetchone()
+            if (
+                market_position is not None
+                and str(market_position[0]).upper() != selected
+            ):
+                await db.commit()
+                return "live_opposite_side_already_attempted"
+
+            historic_market_conflict = await (
+                await db.execute(
+                    """SELECT 1 FROM trades
+                       WHERE market_slug = ? AND execution_mode = 'live'
+                         AND UPPER(outcome) <> ?
+                       LIMIT 1""",
+                    (market_slug, selected),
+                )
+            ).fetchone()
+            if historic_market_conflict is not None:
+                await db.commit()
+                return "live_opposite_side_already_attempted"
+
+            claimed_at = datetime.now(timezone.utc).isoformat()
+            if event_position is None:
+                await db.execute(
+                    """INSERT INTO live_event_positions (
+                           event_slug, market_slug, outcome,
+                           first_signal_id, claimed_at
+                       ) VALUES (?, ?, ?, ?, ?)""",
+                    (event_slug, market_slug, selected, signal_id, claimed_at),
+                )
+            if market_position is None:
+                await db.execute(
+                    """INSERT INTO live_market_sides (
+                           market_slug, outcome, first_signal_id, claimed_at
+                       ) VALUES (?, ?, ?, ?)""",
+                    (market_slug, selected, signal_id, claimed_at),
+                )
+            await db.commit()
+            return None
 
     async def open_trades(self) -> list[dict[str, Any]]:
         return await self._fetchall(

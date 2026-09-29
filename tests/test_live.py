@@ -35,8 +35,17 @@ class Orders:
 
 
 class Client:
-    def __init__(self, orders):
+    def __init__(self, orders, balances=None):
         self.orders = orders
+        self.account = Account(balances)
+
+
+class Account:
+    def __init__(self, response):
+        self.response = response
+
+    def balances(self):
+        return self.response
 
 
 def response(shares, state, *, price="0.48", execution_type=None):
@@ -71,6 +80,27 @@ def test_market_side_identifier():
     assert _split_market_side("some-market::NO") == ("some-market", "NO")
     with pytest.raises(ValueError):
         _split_market_side("some-market")
+
+
+def test_buying_power_reads_usd_buying_power():
+    value = executor(Orders())
+    value._client = Client(Orders(), {
+        "balances": [
+            {"currency": "USDC", "buyingPower": 999},
+            {"currency": "USD", "currentBalance": 100, "buyingPower": 12.34},
+        ]
+    })
+    assert value._buying_power_sync() == pytest.approx(12.34)
+
+
+@pytest.mark.parametrize("response", [None, {}, {"balances": []}, {
+    "balances": [{"currency": "USD", "buyingPower": "invalid"}]
+}])
+def test_buying_power_rejects_malformed_response(response):
+    value = executor(Orders())
+    value._client = Client(Orders(), response)
+    with pytest.raises(ValueError, match="buyingPower|balances|object"):
+        value._buying_power_sync()
 
 
 def test_execution_aggregation_tracks_partial_fill():
