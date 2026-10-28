@@ -28,6 +28,14 @@ LIVE_CHASE_MAX_SECONDS = 15.0
 LIVE_CHASE_MAX_ATTEMPTS = 10
 LIVE_CHASE_RETRY_DELAY_SECONDS = 0.25
 
+LIVE_YES_MIN_PRICE = 0.20
+LIVE_YES_MAX_PRICE = 0.80
+LIVE_YES_MAX_HOURS_BEFORE_EVENT = 48.0
+
+LIVE_NO_MIN_PRICE = 0.60
+LIVE_NO_MAX_PRICE = 0.99
+LIVE_NO_MAX_HOURS_BEFORE_EVENT = 1.0
+
 
 class TradingService:
     def __init__(self, settings: Settings, database: Database):
@@ -237,9 +245,16 @@ class TradingService:
                 for level in book.get("asks") or []
             ]
             tick_size = str(book.get("tick_size") or "0.01")
-            max_price = live_price_ceiling(signal.paper_reference_price, self.settings, tick_size)
+            max_price = live_price_ceiling(
+                signal.paper_reference_price, self.settings, tick_size, target_outcome
+            )
             if asks:
-                price_reason = live_entry_price_reason(min(price for price, _ in asks), self.settings)
+                price_reason = live_strategy_reason(
+                    target_outcome,
+                    min(price for price, _ in asks),
+                    market.event_time or target_market.event_time,
+                    received_at,
+                )
                 if price_reason:
                     await reject(price_reason)
                     return
@@ -383,9 +398,9 @@ class TradingService:
                 stop_reason = "no_liquidity"
                 break
             best_ask = min(price for price, _ in asks)
-            price_reason = live_entry_price_reason(best_ask, self.settings)
+            price_reason = live_strategy_price_reason(target_outcome, best_ask)
             if price_reason:
-                stop_reason = price_reason
+                stop_reason = "strategy_price_outside_range"
                 break
             if best_ask > max_price + 1e-9:
                 stop_reason = "price_above_original_ceiling"
@@ -686,12 +701,49 @@ def _floor_to_tick(price: float, tick_size: str) -> float:
 
 
 def live_price_ceiling(
-    reference_price: float, settings: Settings, tick_size: str
+    reference_price: float, settings: Settings, tick_size: str, outcome: str | None = None
 ) -> float:
     ceiling = min(reference_price + settings.max_price_drift, 0.99)
-    if settings.trading_mode == "live":
+    if outcome is not None:
+        # Dedicated strategy overrides legacy global entry settings.
+        ceiling = min(ceiling, live_strategy_bounds(outcome)[1])
+    elif settings.trading_mode == "live":
         ceiling = min(ceiling, settings.live_max_entry_price)
     return _floor_to_tick(ceiling, tick_size)
+
+
+def live_strategy_bounds(outcome: str) -> tuple[float, float, float]:
+    if outcome == "YES":
+        return LIVE_YES_MIN_PRICE, LIVE_YES_MAX_PRICE, LIVE_YES_MAX_HOURS_BEFORE_EVENT
+    if outcome == "NO":
+        return LIVE_NO_MIN_PRICE, LIVE_NO_MAX_PRICE, LIVE_NO_MAX_HOURS_BEFORE_EVENT
+    raise ValueError(f"Unknown live strategy outcome: {outcome}")
+
+
+def live_strategy_price_reason(outcome: str, price: float) -> str | None:
+    if outcome not in {"YES", "NO"}:
+        return "live_strategy_invalid_outcome"
+    minimum, maximum, _ = live_strategy_bounds(outcome)
+    if not minimum <= price <= maximum:
+        return f"live_strategy_{outcome.lower()}_price_outside_range"
+    return None
+
+
+def live_strategy_reason(
+    outcome: str, price: float, event_time: datetime | None, now: datetime
+) -> str | None:
+    """Gate live execution on economic US price and event start, never expiration."""
+    if not isinstance(event_time, datetime) or event_time.utcoffset() is None:
+        return "live_strategy_missing_event_time"
+    hours_before_event = (event_time - now).total_seconds() / 3600.0
+    if hours_before_event < 0:
+        return "live_strategy_event_started"
+    price_reason = live_strategy_price_reason(outcome, price)
+    if price_reason:
+        return price_reason
+    if hours_before_event > live_strategy_bounds(outcome)[2]:
+        return f"live_strategy_{outcome.lower()}_outside_time_window"
+    return None
 
 
 def live_entry_price_reason(price: float, settings: Settings) -> str | None:

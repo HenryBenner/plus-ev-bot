@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -233,6 +234,12 @@ async def test_repeated_missing_created_at_message_is_deduplicated(tmp_path):
 @pytest.mark.asyncio
 async def test_reversal_is_rejected_after_first_live_order(tmp_path):
     service, database = await configured_service(tmp_path, [attempt("filled", 10)])
+    service.polymarket_us = USClient((0.60, 0.60))
+    async def near_event(slug, title):
+        market = make_market("intl", "international")
+        market = replace(market, event_time=NOW + timedelta(minutes=30))
+        return market
+    service.polymarket.resolve_market = near_event
     try:
         await service.process_message(make_message("YES"), NOW)
         await service.process_message(make_message("NO", "2026-07-23T18:01:00Z"), NOW)
@@ -356,5 +363,112 @@ async def test_reconciliation_repairs_and_reopens_historical_settlements(tmp_pat
         assert reopened["status"] == "open"
         assert reopened["pnl"] is None
         assert reopened["settled_at"] is None
+    finally:
+        await service.stop()
+
+
+@pytest.mark.parametrize('side,price,hours,reason', [
+    ('YES', .20, 0, None), ('YES', .80, 48, None),
+    ('NO', .60, 0, None), ('NO', .99, 1, None),
+    ('YES', .199, 1, 'yes_price_outside_range'),
+    ('YES', .801, 1, 'yes_price_outside_range'),
+    ('NO', .599, 1, 'no_price_outside_range'),
+    ('NO', .991, 1, 'no_price_outside_range'),
+    ('YES', .50, 48.001, 'yes_outside_time_window'),
+    ('NO', .70, 1.001, 'no_outside_time_window'),
+    ('YES', .50, -.001, 'event_started'),
+    ('NO', .70, -.001, 'event_started'),
+    ('YES', .50, None, 'missing_event_time'),
+    ('YES', float('nan'), 1, 'yes_price_outside_range'),
+])
+def test_strategy_boundaries(side, price, hours, reason):
+    from fadebot.service import live_strategy_reason
+    event = NOW + timedelta(hours=hours) if hours is not None else None
+    assert live_strategy_reason(side, price, event, NOW) == (
+        f'live_strategy_{reason}' if reason else None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side,price,hours,reason', [
+    ('YES', .81, 2, 'yes_price_outside_range'),
+    ('NO', .59, .5, 'no_price_outside_range'),
+    ('NO', .70, 2, 'no_outside_time_window'),
+    ('YES', .50, -.1, 'event_started'),
+    ('YES', .50, 49, 'yes_outside_time_window'),
+    ('YES', .50, None, 'missing_event_time'),
+])
+async def test_strategy_rejection_precedes_balance_and_lock(tmp_path, side, price, hours, reason):
+    from unittest.mock import AsyncMock
+    service, database = await configured_service(tmp_path, [], prices=(price,))
+    source = make_market('intl', 'international')
+    source = replace(source, event_time=NOW + timedelta(hours=hours) if hours is not None else None)
+    target = make_market('us-market', 'us')
+    target = replace(target, event_time=None)
+    service.polymarket.resolve_market = AsyncMock(return_value=source)
+    service.market_mapper.map_market = AsyncMock(return_value=USMarketMapping(target, 'YES', 'test'))
+    service.live_executor.buying_power = AsyncMock()
+    service.database.claim_live_position = AsyncMock()
+    try:
+        await service.process_message(make_message(side), NOW)
+        assert service.live_executor.calls == []
+        service.live_executor.buying_power.assert_not_awaited()
+        service.database.claim_live_position.assert_not_awaited()
+        assert (await database.summary('live'))['rejections'] == [
+            {'reason': f'live_strategy_{reason}', 'count': 1}]
+        assert len(await database.recent_trades(mode='paper')) == 1
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side,initial,refresh', [
+    ('YES', .79, .84), ('YES', .21, .19),
+    ('NO', .98, 1.0), ('NO', .61, .59),
+])
+async def test_chase_strategy_bands(tmp_path, side, initial, refresh):
+    from unittest.mock import AsyncMock
+    service, database = await configured_service(
+        tmp_path, [attempt('confirmed_zero_fill')], prices=(initial, refresh))
+    source = make_market('intl', 'international')
+    source = replace(source, event_time=NOW + timedelta(minutes=30))
+    service.polymarket.resolve_market = AsyncMock(return_value=source)
+    message = make_message(side)
+    message['data']['data']['profitable_wallet']['price'] = initial
+    try:
+        await service.process_message(message, NOW)
+        assert len(service.live_executor.calls) == 1
+        assert service.live_executor.calls[0]['max_price'] <= (.80 if side == 'YES' else .99)
+        assert (await database.summary('live'))['rejections'] == [
+            {'reason': 'live_order_strategy_price_outside_range', 'count': 1}]
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source_hours,target_hours,mapping_side,price', [
+    (48, 60, 'YES', .20), (None, 48, 'YES', .80),
+    (.5, 60, 'NO', .99), (None, 1, 'NO', .60),
+])
+async def test_strategy_uses_mapped_side_start_time_and_allows_repeats(
+    tmp_path, source_hours, target_hours, mapping_side, price
+):
+    from unittest.mock import AsyncMock
+    service, database = await configured_service(
+        tmp_path, [attempt('filled', 10, price), attempt('filled', 10, price)], prices=(price,))
+    source = make_market('intl', 'international')
+    source = replace(source, event_time=NOW + timedelta(hours=source_hours) if source_hours is not None else None)
+    target = make_market('us-market', 'us')
+    target = replace(target, event_time=NOW + timedelta(hours=target_hours))
+    service.polymarket.resolve_market = AsyncMock(return_value=source)
+    service.market_mapper.map_market = AsyncMock(return_value=USMarketMapping(target, mapping_side, 'test'))
+    try:
+        for created in ['2026-07-23T18:00:00Z', '2026-07-23T18:00:01Z']:
+            message = make_message('YES', created)
+            message['data']['data']['profitable_wallet']['price'] = price
+            await service.process_message(message, NOW)
+        assert len(service.live_executor.calls) == 2
+        assert all(c['requested_shares'] == 10 for c in service.live_executor.calls)
+        assert all(c['token_id'].endswith(mapping_side) for c in service.live_executor.calls)
     finally:
         await service.stop()

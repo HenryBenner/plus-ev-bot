@@ -150,8 +150,8 @@ LIVE_TRADING_ACK=I_UNDERSTAND_REAL_MONEY_IS_AT_RISK
 POLYMARKET_KEY_ID=your-key-id
 POLYMARKET_SECRET_KEY=your-secret-key
 LIVE_SHARES_PER_TRADE=10
-LIVE_MIN_ENTRY_PRICE=0.30
-LIVE_MAX_ENTRY_PRICE=0.90
+LIVE_MIN_ENTRY_PRICE=0.10
+LIVE_MAX_ENTRY_PRICE=0.99
 # Empty means every category; comma-separated values are allowed.
 LIVE_CATEGORY_FILTERS=sports
 # team_winner means sports moneyline/winner markets.
@@ -166,12 +166,19 @@ rejections stop the chase. A timeout or connection failure during submission is
 recorded as `submission_unknown` and is never retried because the server may
 have accepted the order.
 
-The live-only entry band checks the mapped US market's best executable price
-before submission; `0.30` to `0.90` means 30Â¢ through 90Â¢ inclusive. The upper
-limit is also built into the limit-order ceiling, alongside `MAX_PRICE_DRIFT`.
-The exchange could still execute at a better price below 30Â¢ if its book changes
-between the check and the order; a buy limit order cannot enforce a minimum
-execution price.
+Live sports/team-winner entries use the mapped economic US outcome and current
+US best ask. YES requires 20¢–80¢ with 0–48 hours until event start; NO requires
+60¢–99¢ with 0–1 hour until event start. All boundaries are inclusive. The source
+market's event start is preferred, with the mapped US event start as fallback;
+missing starts and already-started events are rejected. Expiration and resolution
+dates are not used for this strategy.
+
+These side-specific bands override the legacy `LIVE_MIN_ENTRY_PRICE` and
+`LIVE_MAX_ENTRY_PRICE` settings. Each refreshed chase book must remain in its
+side's band, and the order ceiling is the lower of the original price-drift
+ceiling and the side's strategy maximum, floored to the market tick. A buy limit
+order cannot enforce a minimum fill price if the book improves after the check.
+Paper eligibility and signal collection are unchanged.
 
 The bot also claims a live YES or NO side for each US market in the existing
 SQLite database before submitting. Subsequent live alerts can add to that same
