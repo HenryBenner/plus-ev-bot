@@ -167,18 +167,33 @@ recorded as `submission_unknown` and is never retried because the server may
 have accepted the order.
 
 Live sports/team-winner entries use the mapped economic US outcome and current
-US best ask. YES requires 20¢–80¢ with 0–48 hours until event start; NO requires
-60¢–99¢ with 0–1 hour until event start. All boundaries are inclusive. The source
-market's event start is preferred, with the mapped US event start as fallback;
-missing starts and already-started events are rejected. Expiration and resolution
-dates are not used for this strategy.
+US best ask. Defaults are YES prices 0.25 through 0.85 with 0 through 48 hours
+until kickoff, and NO prices 0.50 through 0.99 with 0 through 1 hour until kickoff.
+All boundaries are inclusive. Configure these in `.env`:
 
-These side-specific bands override the legacy `LIVE_MIN_ENTRY_PRICE` and
-`LIVE_MAX_ENTRY_PRICE` settings. Each refreshed chase book must remain in its
-side's band, and the order ceiling is the lower of the original price-drift
-ceiling and the side's strategy maximum, floored to the market tick. A buy limit
-order cannot enforce a minimum fill price if the book improves after the check.
-Paper eligibility and signal collection are unchanged.
+```dotenv
+LIVE_YES_MIN_PRICE=0.25
+LIVE_YES_MAX_PRICE=0.85
+LIVE_YES_MAX_HOURS_BEFORE_EVENT=48
+LIVE_NO_MIN_PRICE=0.50
+LIVE_NO_MAX_PRICE=0.99
+LIVE_NO_MAX_HOURS_BEFORE_EVENT=1
+```
+
+Price ranges must satisfy `0 < minimum <= maximum < 1`; maximum hours must be
+finite and nonnegative. The source kickoff is preferred, with mapped US kickoff
+as fallback. Missing starts and already-started events are rejected; expiration
+and resolution dates never substitute for kickoff.
+
+`LIVE_MIN_ENTRY_PRICE` and `LIVE_MAX_ENTRY_PRICE` remain legacy broad
+safety-envelope settings, not the side-specific strategy. As before, the dedicated
+strategy overrides them for mapped live entries. Each refreshed chase book must
+stay inside its side's configured range. The order ceiling is the lower of the
+original price-drift ceiling and configured strategy maximum, floored to the
+market tick. A buy limit cannot enforce a minimum fill price if the book improves
+after the check. Strategy evaluations log the outcome, US ask, hours to kickoff,
+configured bounds, and allow/reject reason. Wallet P&L does not affect this strategy.
+Paper collection and position sizing (`LIVE_SHARES_PER_TRADE`) are unchanged.
 
 The bot also claims a live YES or NO side for each US market in the existing
 SQLite database before submitting. Subsequent live alerts can add to that same

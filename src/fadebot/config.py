@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,9 +43,25 @@ class Settings:
     live_shares_per_trade: int = 10
     live_min_entry_price: float = 0.30
     live_max_entry_price: float = 0.90
+    live_yes_min_price: float = 0.25
+    live_yes_max_price: float = 0.85
+    live_yes_max_hours_before_event: float = 48
+    live_no_min_price: float = 0.5
+    live_no_max_price: float = 0.99
+    live_no_max_hours_before_event: float = 1
     live_category_filters: tuple[str, ...] = ("sports",)
     live_market_type_filters: tuple[str, ...] = ("team_winner",)
     log_level: str = "INFO"
+
+    def __post_init__(self) -> None:
+        for side in ("yes", "no"):
+            minimum = getattr(self, f"live_{side}_min_price")
+            maximum = getattr(self, f"live_{side}_max_price")
+            hours = getattr(self, f"live_{side}_max_hours_before_event")
+            if not 0 < minimum <= maximum < 1:
+                raise ValueError(f"LIVE_{side.upper()} price range must satisfy 0 < minimum <= maximum < 1")
+            if not math.isfinite(hours) or hours < 0:
+                raise ValueError(f"LIVE_{side.upper()}_MAX_HOURS_BEFORE_EVENT must be finite and nonnegative")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -112,6 +129,12 @@ class Settings:
             live_shares_per_trade=live_shares,
             live_min_entry_price=live_min_price,
             live_max_entry_price=live_max_price,
+            live_yes_min_price=float(os.getenv("LIVE_YES_MIN_PRICE", "0.25")),
+            live_yes_max_price=float(os.getenv("LIVE_YES_MAX_PRICE", "0.85")),
+            live_yes_max_hours_before_event=float(os.getenv("LIVE_YES_MAX_HOURS_BEFORE_EVENT", "48")),
+            live_no_min_price=float(os.getenv("LIVE_NO_MIN_PRICE", "0.5")),
+            live_no_max_price=float(os.getenv("LIVE_NO_MAX_PRICE", "0.99")),
+            live_no_max_hours_before_event=float(os.getenv("LIVE_NO_MAX_HOURS_BEFORE_EVENT", "1")),
             live_category_filters=_csv_env("LIVE_CATEGORY_FILTERS", "sports"),
             live_market_type_filters=_csv_env("LIVE_MARKET_TYPE_FILTERS", "team_winner"),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),

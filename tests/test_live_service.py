@@ -368,11 +368,12 @@ async def test_reconciliation_repairs_and_reopens_historical_settlements(tmp_pat
 
 
 @pytest.mark.parametrize('side,price,hours,reason', [
-    ('YES', .20, 0, None), ('YES', .80, 48, None),
-    ('NO', .60, 0, None), ('NO', .99, 1, None),
-    ('YES', .199, 1, 'yes_price_outside_range'),
-    ('YES', .801, 1, 'yes_price_outside_range'),
-    ('NO', .599, 1, 'no_price_outside_range'),
+    ('YES', .50, 1, None), ('NO', .75, 1, None),
+    ('YES', .25, 0, None), ('YES', .85, 48, None),
+    ('NO', .50, 0, None), ('NO', .99, 1, None),
+    ('YES', .249, 1, 'yes_price_outside_range'),
+    ('YES', .851, 1, 'yes_price_outside_range'),
+    ('NO', .499, 1, 'no_price_outside_range'),
     ('NO', .991, 1, 'no_price_outside_range'),
     ('YES', .50, 48.001, 'yes_outside_time_window'),
     ('NO', .70, 1.001, 'no_outside_time_window'),
@@ -384,15 +385,15 @@ async def test_reconciliation_repairs_and_reopens_historical_settlements(tmp_pat
 def test_strategy_boundaries(side, price, hours, reason):
     from fadebot.service import live_strategy_reason
     event = NOW + timedelta(hours=hours) if hours is not None else None
-    assert live_strategy_reason(side, price, event, NOW) == (
+    assert live_strategy_reason(side, price, event, NOW, Settings(prediction_hunt_api_key="test")) == (
         f'live_strategy_{reason}' if reason else None
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side,price,hours,reason', [
-    ('YES', .81, 2, 'yes_price_outside_range'),
-    ('NO', .59, .5, 'no_price_outside_range'),
+    ('YES', .86, 2, 'yes_price_outside_range'),
+    ('NO', .49, .5, 'no_price_outside_range'),
     ('NO', .70, 2, 'no_outside_time_window'),
     ('YES', .50, -.1, 'event_started'),
     ('YES', .50, 49, 'yes_outside_time_window'),
@@ -423,8 +424,8 @@ async def test_strategy_rejection_precedes_balance_and_lock(tmp_path, side, pric
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side,initial,refresh', [
-    ('YES', .79, .84), ('YES', .21, .19),
-    ('NO', .98, 1.0), ('NO', .61, .59),
+    ('YES', .84, .86), ('YES', .26, .24),
+    ('NO', .98, 1.0), ('NO', .51, .49),
 ])
 async def test_chase_strategy_bands(tmp_path, side, initial, refresh):
     from unittest.mock import AsyncMock
@@ -438,7 +439,7 @@ async def test_chase_strategy_bands(tmp_path, side, initial, refresh):
     try:
         await service.process_message(message, NOW)
         assert len(service.live_executor.calls) == 1
-        assert service.live_executor.calls[0]['max_price'] <= (.80 if side == 'YES' else .99)
+        assert service.live_executor.calls[0]['max_price'] <= (.85 if side == 'YES' else .99)
         assert (await database.summary('live'))['rejections'] == [
             {'reason': 'live_order_strategy_price_outside_range', 'count': 1}]
     finally:
@@ -447,8 +448,8 @@ async def test_chase_strategy_bands(tmp_path, side, initial, refresh):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source_hours,target_hours,mapping_side,price', [
-    (48, 60, 'YES', .20), (None, 48, 'YES', .80),
-    (.5, 60, 'NO', .99), (None, 1, 'NO', .60),
+    (48, 60, 'YES', .25), (None, 48, 'YES', .85),
+    (.5, 60, 'NO', .99), (None, 1, 'NO', .50),
 ])
 async def test_strategy_uses_mapped_side_start_time_and_allows_repeats(
     tmp_path, source_hours, target_hours, mapping_side, price
@@ -472,3 +473,35 @@ async def test_strategy_uses_mapped_side_start_time_and_allows_repeats(
         assert all(c['token_id'].endswith(mapping_side) for c in service.live_executor.calls)
     finally:
         await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side,initial,refresh", [("YES", .55, .61), ("NO", .55, .39)])
+async def test_custom_strategy_controls_chase(tmp_path, side, initial, refresh):
+    from unittest.mock import AsyncMock
+    service, database = await configured_service(
+        tmp_path, [attempt("confirmed_zero_fill")], prices=(initial, refresh))
+    service.settings = replace(service.settings, **{
+        f"live_{side.lower()}_min_price": .4,
+        f"live_{side.lower()}_max_price": .6,
+        f"live_{side.lower()}_max_hours_before_event": 3,
+    })
+    try:
+        await service.process_message(make_message(side), NOW)
+        assert len(service.live_executor.calls) == 1
+        assert service.live_executor.calls[0]["max_price"] == .6
+        assert (await database.summary("live"))["rejections"] == [
+            {"reason": "live_order_strategy_price_outside_range", "count": 1}]
+    finally:
+        await service.stop()
+
+
+def test_custom_strategy_time_and_logging(caplog):
+    import logging
+    from fadebot.service import live_strategy_reason
+    settings = Settings(prediction_hunt_api_key="test", live_yes_max_hours_before_event=2)
+    with caplog.at_level(logging.INFO):
+        assert live_strategy_reason("YES", .5, NOW + timedelta(hours=3), NOW, settings) == "live_strategy_yes_outside_time_window"
+        assert live_strategy_reason("YES", .5, NOW + timedelta(hours=2), NOW, settings) is None
+    assert "us_best_ask=0.5" in caplog.text
+    assert "price_range=(0.25, 0.85) max_hours=2 result=allow" in caplog.text

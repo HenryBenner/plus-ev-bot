@@ -247,3 +247,13 @@ def test_team_winner_excludes_partial_game_markets():
         )
         == "soccer_game_exact_score"
     )
+
+
+@pytest.mark.parametrize("platform", ["us", "international"])
+def test_expiration_never_substitutes_for_kickoff(platform):
+    from fadebot.clients import _international_market
+    raw = {key: value for key, value in MARKET.items() if key != "gameStartTime"}
+    parser = _us_market if platform == "us" else _international_market
+    market = parser(raw, {})
+    assert market.event_time is None
+    assert market.expiration_time == datetime(2026, 9, 6, tzinfo=timezone.utc)

@@ -28,14 +28,6 @@ LIVE_CHASE_MAX_SECONDS = 15.0
 LIVE_CHASE_MAX_ATTEMPTS = 10
 LIVE_CHASE_RETRY_DELAY_SECONDS = 0.25
 
-LIVE_YES_MIN_PRICE = 0.20
-LIVE_YES_MAX_PRICE = 0.80
-LIVE_YES_MAX_HOURS_BEFORE_EVENT = 48.0
-
-LIVE_NO_MIN_PRICE = 0.60
-LIVE_NO_MAX_PRICE = 0.99
-LIVE_NO_MAX_HOURS_BEFORE_EVENT = 1.0
-
 
 class TradingService:
     def __init__(self, settings: Settings, database: Database):
@@ -254,6 +246,7 @@ class TradingService:
                     min(price for price, _ in asks),
                     market.event_time or target_market.event_time,
                     received_at,
+                    self.settings,
                 )
                 if price_reason:
                     await reject(price_reason)
@@ -398,7 +391,7 @@ class TradingService:
                 stop_reason = "no_liquidity"
                 break
             best_ask = min(price for price, _ in asks)
-            price_reason = live_strategy_price_reason(target_outcome, best_ask)
+            price_reason = live_strategy_price_reason(target_outcome, best_ask, self.settings)
             if price_reason:
                 stop_reason = "strategy_price_outside_range"
                 break
@@ -706,44 +699,52 @@ def live_price_ceiling(
     ceiling = min(reference_price + settings.max_price_drift, 0.99)
     if outcome is not None:
         # Dedicated strategy overrides legacy global entry settings.
-        ceiling = min(ceiling, live_strategy_bounds(outcome)[1])
+        ceiling = min(ceiling, live_strategy_bounds(outcome, settings)[1])
     elif settings.trading_mode == "live":
         ceiling = min(ceiling, settings.live_max_entry_price)
     return _floor_to_tick(ceiling, tick_size)
 
 
-def live_strategy_bounds(outcome: str) -> tuple[float, float, float]:
+def live_strategy_bounds(outcome: str, settings: Settings) -> tuple[float, float, float]:
     if outcome == "YES":
-        return LIVE_YES_MIN_PRICE, LIVE_YES_MAX_PRICE, LIVE_YES_MAX_HOURS_BEFORE_EVENT
+        return settings.live_yes_min_price, settings.live_yes_max_price, settings.live_yes_max_hours_before_event
     if outcome == "NO":
-        return LIVE_NO_MIN_PRICE, LIVE_NO_MAX_PRICE, LIVE_NO_MAX_HOURS_BEFORE_EVENT
+        return settings.live_no_min_price, settings.live_no_max_price, settings.live_no_max_hours_before_event
     raise ValueError(f"Unknown live strategy outcome: {outcome}")
 
 
-def live_strategy_price_reason(outcome: str, price: float) -> str | None:
+def live_strategy_price_reason(outcome: str, price: float, settings: Settings) -> str | None:
     if outcome not in {"YES", "NO"}:
         return "live_strategy_invalid_outcome"
-    minimum, maximum, _ = live_strategy_bounds(outcome)
+    minimum, maximum, _ = live_strategy_bounds(outcome, settings)
     if not minimum <= price <= maximum:
         return f"live_strategy_{outcome.lower()}_price_outside_range"
     return None
 
 
 def live_strategy_reason(
-    outcome: str, price: float, event_time: datetime | None, now: datetime
+    outcome: str, price: float, event_time: datetime | None, now: datetime,
+    settings: Settings,
 ) -> str | None:
     """Gate live execution on economic US price and event start, never expiration."""
+    hours = None
+    bounds = live_strategy_bounds(outcome, settings) if outcome in {"YES", "NO"} else None
     if not isinstance(event_time, datetime) or event_time.utcoffset() is None:
-        return "live_strategy_missing_event_time"
-    hours_before_event = (event_time - now).total_seconds() / 3600.0
-    if hours_before_event < 0:
-        return "live_strategy_event_started"
-    price_reason = live_strategy_price_reason(outcome, price)
-    if price_reason:
-        return price_reason
-    if hours_before_event > live_strategy_bounds(outcome)[2]:
-        return f"live_strategy_{outcome.lower()}_outside_time_window"
-    return None
+        reason = "live_strategy_missing_event_time"
+    else:
+        hours = (event_time - now).total_seconds() / 3600.0
+        reason = live_strategy_price_reason(outcome, price, settings)
+        if hours < 0:
+            reason = "live_strategy_event_started"
+        elif reason is None and hours > bounds[2]:
+            reason = f"live_strategy_{outcome.lower()}_outside_time_window"
+    logger.info(
+        "LIVE STRATEGY outcome=%s us_best_ask=%s hours_before_event=%s "
+        "price_range=%s max_hours=%s result=%s",
+        outcome, price, hours, bounds[:2] if bounds else None,
+        bounds[2] if bounds else None, reason or "allow",
+    )
+    return reason
 
 
 def live_entry_price_reason(price: float, settings: Settings) -> str | None:
